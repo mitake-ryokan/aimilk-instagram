@@ -17,6 +17,9 @@
     post.json      いつ出すか（publish_at）と、自分用の題（title）
     caption.txt    Instagramのキャプション全文
     1.jpg 2.jpg …  画像。1枚なら単体、2〜10枚ならカルーセル。並びは数字の順
+  リール（動画）のときは画像の代わりに（2026-12-25 追加）
+    video.mp4      動画（縦1080x1920、H.264/AAC、3秒〜15分、300MBまで）
+    cover.jpg      カバー（サムネ）。縦1080x1920のJPEG。なくても出せる
 
 ■ このスクリプトが書き足すもの（人は触らない）
     published.json  投稿できた記録。これがあるものは二度と出さない
@@ -45,6 +48,7 @@ EXPIRE_AFTER = dt.timedelta(hours=24)   # これより古いものは出さな�
 MAX_HASHTAGS = 5                        # みたけの決まり（Instagramは5個まで）
 MAX_CAPTION = 2200                      # Instagramのキャプション上限
 RESULT_FILES = ("published.json", "failed.json", "expired.json")
+MAX_VIDEO_MB = 300                      # リールの動画の上限
 
 
 class PostError(Exception):
@@ -105,6 +109,15 @@ def load(d):
         if len(tags) > MAX_HASHTAGS:
             problems.append(f"ハッシュタグが{len(tags)}個あります（みたけの決まりは{MAX_HASHTAGS}個まで）")
 
+    video = d / "video.mp4"
+    if video.exists():
+        # リール：画像の代わりに動画（＋カバー）。imgs には [動画, カバー] を入れて返す
+        problems.extend(check_reel(d))
+        if problems:
+            raise PostError("\n".join(f"  - {x}" for x in problems))
+        cover = d / "cover.jpg"
+        return when, caption, [video] + ([cover] if cover.exists() else [])
+
     imgs = images_of(d)
     if not imgs:
         problems.append("画像（1.jpg, 2.jpg …）がありません")
@@ -136,6 +149,35 @@ def check_image(p):
     except ImportError:
         pass
     return out
+
+
+def check_reel(d):
+    """リールの動画とカバーの点検。"""
+    out = []
+    video = d / "video.mp4"
+    head = video.read_bytes()[:12]
+    if head[4:8] != b"ftyp":
+        out.append("video.mp4 がMP4ではありません")
+    mb = video.stat().st_size / 1024 / 1024
+    if mb > MAX_VIDEO_MB:
+        out.append(f"video.mp4 が{mb:.0f}MBあります（{MAX_VIDEO_MB}MBまで）")
+    if images_of(d):
+        out.append("video.mp4 と 1.jpg が両方あります。リールなら画像は cover.jpg だけにしてください")
+    cover = d / "cover.jpg"
+    if cover.exists():
+        if cover.read_bytes()[:2] != b"\xff\xd8":
+            out.append("cover.jpg がJPEGではありません")
+    return out
+
+
+def is_reel(files):
+    return bool(files) and files[0].suffix.lower() == ".mp4"
+
+
+def kind_of(files):
+    if is_reel(files):
+        return "リール" + ("（カバーあり）" if len(files) > 1 else "（カバーなし）")
+    return "単体" if len(files) == 1 else f"カルーセル{len(files)}枚"
 
 
 def status_of(d):
@@ -192,7 +234,7 @@ def check_all():
             bad += 1
             print(f"::error::{d.name} に直すところがあります\n{e}")
             continue
-        kind = "単体" if len(imgs) == 1 else f"カルーセル{len(imgs)}枚"
+        kind = kind_of(imgs)
         print(f"■ {d.name}: {when.astimezone(JST):%Y-%m-%d %H:%M} に出します（{kind}）")
         if when < now - EXPIRE_AFTER:
             bad += 1
@@ -313,7 +355,7 @@ def run(dry_run=False):
                                  "出していません。出したい場合は時刻を直してください。")
             continue
 
-        kind = "単体" if len(imgs) == 1 else f"カルーセル{len(imgs)}枚"
+        kind = kind_of(imgs)
         print(f"■ 今から出します: {d.name}（{kind}）")
         if dry_run:
             print("---- キャプション ----")
@@ -326,7 +368,11 @@ def run(dry_run=False):
                 token_ready = True
             urls = [image_url(d, p) for p in imgs]
             wait_urls_live(urls)
-            if len(urls) == 1:
+            if is_reel(imgs):
+                post_id = ig.post_reel(imgs[0], caption,
+                                       cover_url=urls[1] if len(urls) > 1 else None,
+                                       video_url=urls[0])
+            elif len(urls) == 1:
                 post_id = ig.post_single(urls[0], caption)
             else:
                 post_id = ig.post_carousel(urls, caption)

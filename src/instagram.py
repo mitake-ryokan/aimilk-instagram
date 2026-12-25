@@ -173,3 +173,52 @@ def post_single(image_url, caption, token=None, ig_user_id=None):
     _wait_ready(cid, token)
     return _post(f"{config.IG_GRAPH}/{ig}/media_publish",
                  creation_id=cid, access_token=token).get("id")
+
+
+# ---------------------------------------------------------------- リール（動画）
+# ■ 動画は2通りの渡し方を用意している（2026-12-25 追加）
+#   1. 動画ファイルそのものを Meta のサーバーに送る（resumable upload）
+#      公式の手順: コンテナを upload_type=resumable で作る → 返ってきた uri に動画を送る
+#   2. 1が使えなかったときだけ、公開URL（GitHub）を渡して Instagram に取りに来てもらう
+# どちらの窓口が今のログイン方式で通るかは、Metaの説明が食い違っていて事前に確かめられなかった。
+# だから1を試して、コンテナを作る段階で断られたら2に切り替える。
+# 動画の処理は画像より時間がかかるので、待ち時間を長く取る（最大15分）。
+def post_reel(video_path, caption, cover_url=None, video_url=None,
+              token=None, ig_user_id=None):
+    """リールを投稿して、投稿IDを返す。video_path はローカルの mp4。"""
+    import os
+    token = token or config.IG_ACCESS_TOKEN
+    ig = ig_user_id or config.IG_USER_ID or "me"
+    base = dict(media_type="REELS", caption=caption, share_to_feed="true",
+                access_token=token)
+    if cover_url:
+        base["cover_url"] = cover_url
+
+    cid = None
+    try:
+        res = _post(f"{config.IG_GRAPH}/{ig}/media", upload_type="resumable", **base)
+        cid, uri = res["id"], res.get("uri")
+        if not uri:
+            raise InstagramError(f"送り先(uri)が返ってきませんでした: {res}")
+        size = os.path.getsize(video_path)
+        with open(video_path, "rb") as fh:
+            r = requests.post(uri, data=fh, timeout=600, headers={
+                "Authorization": f"OAuth {token}",
+                "offset": "0",
+                "file_size": str(size),
+            })
+        if not r.ok:
+            raise InstagramError(f"動画の送信に失敗: {r.status_code} {r.text[:400]}")
+        print(f"  動画を送りました（{size // 1024 // 1024}MB）: コンテナ {cid}")
+    except InstagramError as e:
+        if cid or not video_url:
+            raise
+        print(f"  直接送る方式は使えませんでした。公開URL方式に切り替えます: {str(e)[:200]}")
+        cid = _post(f"{config.IG_GRAPH}/{ig}/media", video_url=video_url, **base)["id"]
+        print(f"  コンテナ作成（公開URL方式）: {cid}")
+
+    _wait_ready(cid, token, timeout=900)
+    published = _post(f"{config.IG_GRAPH}/{ig}/media_publish",
+                      creation_id=cid, access_token=token)
+    print(f"  公開完了: {published}")
+    return published.get("id")
